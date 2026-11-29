@@ -9,6 +9,12 @@ from sanskrit_tagger.device_util import get_device, copy_data_to_device
 from sanskrit_tagger.preprocess import clean_text
 from sanskrit_tagger.transliteration import normalize_to_slp1
 
+# Начиная с моделей, обученных после ноября 2026, в словаре символов есть
+# отдельный индекс для символа вне словаря. У моделей, выпущенных раньше,
+# его нет, и неизвестный символ получал индекс 0 — тот же, что у паддинга.
+UNK_TOKEN = '<UNK>'
+
+
 class POSTagger:
     def __init__(self, model, char2id, id2label, device=None, batch_size=64):
         self.model = model
@@ -16,6 +22,9 @@ class POSTagger:
         self.id2label = id2label
         self.device = device
         self.batch_size = batch_size
+        # Совместимость со старыми моделями: если в словаре чекпоинта нет
+        # <UNK>, поведение остаётся прежним (неизвестный символ -> 0).
+        self.unk_id = char2id.get(UNK_TOKEN, 0)
 
     def __call__(self, sentences):
         if isinstance(sentences, str):
@@ -27,19 +36,8 @@ class POSTagger:
         # 2. Токенизация (разбиваем на слова)
         tokenized_corpus = [sent.split() for sent in sentences]
         
-        # 3. Считаем макс. длины как в collate_fn (только для текущего набора предложений)
-        batch_max_sent_len = max(len(sent) for sent in tokenized_corpus)
-        batch_max_token_len = max(max(len(word) for word in sent) for sent in tokenized_corpus)
-
-        # 4. Формируем тензор в точности как в pos_collate_fn
-        # inputs shape: (Batch, MaxSentLen, MaxTokenLen)
-        inputs = torch.zeros((len(sentences), batch_max_sent_len, batch_max_token_len), dtype=torch.long)
-
-        for sent_i, sentence in enumerate(tokenized_corpus):
-            for token_i, token in enumerate(sentence):
-                for char_i, char in enumerate(token):
-                    # Используем тот же char2id.get(char, 0) и ТОТ ЖЕ ИНДЕКС (без +1)
-                    inputs[sent_i, token_i, char_i] = self.char2id.get(char, 0)
+        # 3-4. Формируем тензор в точности как в pos_collate_fn
+        inputs = self.encode(tokenized_corpus)
 
         # 5. Предикт
         # Важно: TensorDataset тут нужен только для упаковки, 
@@ -60,6 +58,23 @@ class POSTagger:
             
         return result
     
+    def encode(self, tokenized_corpus):
+        """Токенизированные предложения -> тензор (Batch, MaxSentLen, MaxTokenLen).
+
+        Паддинг — нули, неизвестный символ — self.unk_id. На старых моделях,
+        где в словаре нет <UNK>, это тот же ноль, что и раньше.
+        """
+        batch_max_sent_len = max(len(sent) for sent in tokenized_corpus)
+        batch_max_token_len = max(max(len(word) for word in sent) for sent in tokenized_corpus)
+
+        inputs = torch.zeros((len(tokenized_corpus), batch_max_sent_len, batch_max_token_len),
+                             dtype=torch.long)
+        for sent_i, sentence in enumerate(tokenized_corpus):
+            for token_i, token in enumerate(sentence):
+                for char_i, char in enumerate(token):
+                    inputs[sent_i, token_i, char_i] = self.char2id.get(char, self.unk_id)
+        return inputs
+
     def _predict_with_model(self, dataset, return_labels=False):
         device = get_device(self.device)
         results_by_batch = []

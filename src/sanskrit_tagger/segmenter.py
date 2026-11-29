@@ -5,12 +5,16 @@ from sanskrit_tagger.preprocess import preprocess_sanskrit_text
 from sanskrit_tagger.transliteration import normalize_result, normalize_to_slp1
 
 class Segmenter:
+    UNK_TOKEN = '<UNK>'
+
     def __init__(self, model, char2id, device=None, beam_width=5):
         self.model = model
         self.char2id = char2id
         self.id2char = {idx: char for char, idx in char2id.items()}
         self.device = get_device(device)
         self.beam_width = beam_width
+        # Совместимость: у старых словарей отдельного <UNK> нет
+        self.unk_id = char2id.get(self.UNK_TOKEN, 0)
         self.SOS = self.char2id['<SOS>']
         self.EOS = self.char2id['<EOS>']
 
@@ -59,7 +63,7 @@ class Segmenter:
         
         # 1. Подготовка входа (SLP1 -> Индексы)
         # Добавляем <EOS> 
-        tokens = [self.char2id.get(c, 0) for c in sentence] + [self.EOS]
+        tokens = [self.char2id.get(c, self.unk_id) for c in sentence] + [self.EOS]
         src_tensor = torch.LongTensor(tokens).unsqueeze(0).to(self.device)
         
         with torch.no_grad():
@@ -122,7 +126,7 @@ class Segmenter:
         
         # 1. Подготовка входа (SLP1 -> Индексы)
         # Добавляем <EOS> 
-        tokens = [self.char2id.get(c, 0) for c in sentence] + [self.EOS]
+        tokens = [self.char2id.get(c, self.unk_id) for c in sentence] + [self.EOS]
         src_tensor = torch.LongTensor(tokens).unsqueeze(0).to(self.device)
         
         with torch.no_grad():
