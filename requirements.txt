@@ -3,5 +3,6 @@ numpy
 tqdm
 
 indic_transliteration
+huggingface_hub
 
 pytest
