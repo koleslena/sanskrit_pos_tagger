@@ -19,3 +19,9 @@ def load_corrector(**kwargs):
     """Корректор OCR с весами с Hugging Face Hub."""
     from sanskrit_tagger.corrector.hub import load_corrector as load
     return load(**kwargs)
+
+
+def load_lexicon(**kwargs):
+    """Лексикон словоформ санскрита с Hugging Face Hub."""
+    from sanskrit_tagger.corrector.hub import load_lexicon as load
+    return load(**kwargs)

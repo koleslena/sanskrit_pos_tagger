@@ -11,6 +11,7 @@ REPO = "koleslena/sanskrit-ocr-corrector"
 #: Имена файлов в репозитории весов.
 TAGGER, ENCODER = "edit_tagger.pth", "encoder.pth"
 VOCAB, TABLE = "vocab.json", "confusion.json"
+LEXICON = "lexicon.txt"
 
 
 def load_corrector(repo_id=REPO, revision=None, hybrid=True, device=None,
@@ -35,3 +36,12 @@ def load_corrector(repo_id=REPO, revision=None, hybrid=True, device=None,
             channel = build_channel(json.load(fh))
     return Corrector(model, vocab, lm=lm, channel=channel, device=device,
                      **kwargs)
+
+
+def load_lexicon(repo_id=REPO, revision=None):
+    """Лексикон словоформ из того же репозитория, что и веса."""
+    from huggingface_hub import hf_hub_download
+
+    from sanskrit_tagger.corrector.lexicon import Lexicon
+    return Lexicon.load(hf_hub_download(repo_id, LEXICON,
+                                        revision=revision))

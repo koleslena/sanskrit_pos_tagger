@@ -103,6 +103,19 @@ for edit in result.edits:
 Текст корректора не проходит через препроцессинг теггера: дефисы, цифры и
 данды сохраняются. Вход — деванагари.
 
+Отдельно можно пометить слова, которых нет в лексиконе словоформ. Это не
+исправление, а подсказка, куда смотреть: в распознанном тексте такое слово
+ошибочно примерно в половине случаев.
+
+```python
+from sanskrit_tagger.tagger_factory import load_lexicon
+from sanskrit_tagger.corrector.lexicon import suspicious
+
+lexicon = load_lexicon()
+for start, end, word in suspicious(result.text, lexicon):
+    print(start, end, word)
+```
+
 ## 📊 Пример вывода (Output Example)
 
 Библиотека возвращает детальные теги для каждого токена:
