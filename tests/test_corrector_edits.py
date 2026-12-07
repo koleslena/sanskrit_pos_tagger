@@ -5,7 +5,8 @@ import numpy as np
 
 from sanskrit_tagger.corrector import fusion
 from sanskrit_tagger.corrector.corrector import (
-    Corrector, Edit, Result, apply_edits, edits_for, sure)
+    Corrector, Edit, Result, apply_edits, denoise_edits, edits_for,
+    is_denoiser, sure)
 from sanskrit_tagger.corrector.vocab import Vocab
 
 VOCAB = Vocab(list("कखगबवम "))
@@ -106,3 +107,60 @@ def test_list_in_list_out():
     results = corrector(["कव", "कम"])
     assert [r.text for r in results] == ["खव", "खम"]
     assert results[0].script == "devanagari"
+
+
+# --- денойзер ---------------------------------------------------------------
+
+def denoised(source, plan, ins=None, known=None, threshold=0.3):
+    """Ответы, при которых денойзер оставляет всё, кроме мест из plan:
+    позиция -> (знак, вероятность); пустой знак значит «убрать»."""
+    n = len(source) + 1
+    keep, alt_chars, alt = [0.9] * n, [""] * n, [0.05] * n
+    for i, (char, p) in plan.items():
+        keep[i], alt_chars[i], alt[i] = 1.0 - p, char, p
+    ins_chars, ins_p = [""] * n, [0.9] * n
+    for i, (char, p) in (ins or {}).items():
+        ins_chars[i], ins_p[i] = char, p
+    return denoise_edits(source, keep, alt_chars, alt, ins_chars, ins_p,
+                         known, threshold)
+
+
+def test_denoiser_replaces_where_another_sign_is_more_likely():
+    edits = denoised("कबग", {2: ("व", 0.8)})
+    assert edits == [Edit(1, 2, "ब", "व", 0.8)]
+    assert apply_edits("कबग", edits) == "कवग"
+
+
+def test_denoiser_deletes_when_the_answer_is_nothing():
+    edits = denoised("कबग", {3: ("", 0.7)})
+    assert edits == [Edit(2, 3, "ग", "", 0.7)]
+
+
+def test_denoiser_keeps_unsure_and_unknown_signs():
+    assert denoised("कबग", {2: ("व", 0.45)}) == []        # 0.55 за ब
+    assert denoised("कबग", {2: ("व", 0.25)}) == []        # ниже порога
+    assert denoised("कzग", {2: ("व", 0.9)},
+                    known=[True, True, False, True]) == []
+
+
+def test_denoiser_insertions_come_from_their_own_head():
+    edits = denoised("कग", {}, ins={0: ("अ", 0.6), 1: ("्", 0.2)})
+    assert edits == [Edit(0, 0, "", "अ", 0.6)]
+
+
+def test_denoiser_edits_come_in_text_order():
+    edits = denoised("कबगब", {2: ("व", 0.8), 4: ("व", 0.9)},
+                     ins={2: (" ", 0.7)})
+    assert [(e.start, e.end, e.now) for e in edits] == [
+        (1, 2, "व"), (2, 2, " "), (3, 4, "व")]
+    assert apply_edits("कबगब", edits) == "कव गव"
+
+
+def test_model_kind_is_read_from_its_config():
+    class Model:
+        def __init__(self, config):
+            self.config = config
+
+    assert is_denoiser(Model({"decode": "denoise"}))
+    assert not is_denoiser(Model({"d_model": 512}))
+    assert not is_denoiser(object())

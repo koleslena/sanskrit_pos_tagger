@@ -64,3 +64,99 @@ def test_higher_threshold_never_adds_edits(parts):
     for a, b in zip(loose, tight):
         assert len(b.edits) <= len(a.edits)
         assert all(e in a.edits for e in b.edits)
+
+
+# --- денойзер и выбор модели ------------------------------------------------
+
+@pytest.fixture
+def denoiser(parts):
+    model, vocab = parts
+    model.config["decode"] = "denoise"
+    return model, vocab
+
+
+def test_denoiser(denoiser):
+    model, vocab = denoiser
+    corrector = get_corrector(model, vocab, device="cpu")
+    assert corrector.kind == "denoiser"
+    check(corrector)
+
+
+def test_denoiser_ignores_the_hybrid(denoiser):
+    model, vocab = denoiser
+    plain = Corrector(model, vocab, device="cpu")
+    hybrid = Corrector(model, vocab, lm=model, channel=CHANNEL,
+                       device="cpu")
+    assert hybrid.lm is None
+    assert [r.text for r in hybrid(TEXTS)] == [r.text for r in plain(TEXTS)]
+
+
+def test_old_model_is_still_a_tagger(parts):
+    model, vocab = parts
+    assert Corrector(model, vocab, device="cpu").kind == "tagger"
+
+
+class EntryNotFoundError(Exception):
+    """Как у huggingface_hub: файла в репозитории нет."""
+
+
+def fake_hub(monkeypatch, tmp_path, parts, with_denoiser):
+    import huggingface_hub
+
+    model, vocab = parts
+    files = {}
+    model.save(tmp_path / "edit_tagger.pth")
+    files["edit_tagger.pth"] = tmp_path / "edit_tagger.pth"
+    model.save(tmp_path / "encoder.pth")
+    files["encoder.pth"] = tmp_path / "encoder.pth"
+    vocab.save(tmp_path / "vocab.json")
+    files["vocab.json"] = tmp_path / "vocab.json"
+    (tmp_path / "confusion.json").write_text('{"per_char": {}}',
+                                             encoding="utf-8")
+    files["confusion.json"] = tmp_path / "confusion.json"
+    if with_denoiser:
+        model.config["decode"] = "denoise"
+        model.save(tmp_path / "denoiser.pth")
+        model.config.pop("decode")
+        files["denoiser.pth"] = tmp_path / "denoiser.pth"
+    asked = []
+
+    def download(repo_id, name, revision=None, **kw):
+        asked.append(name)
+        if name not in files:
+            raise EntryNotFoundError(name)
+        return str(files[name])
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    return asked
+
+
+def test_hub_takes_the_denoiser_when_it_is_there(monkeypatch, tmp_path,
+                                                 parts):
+    from sanskrit_tagger.corrector.hub import load_corrector
+
+    asked = fake_hub(monkeypatch, tmp_path, parts, with_denoiser=True)
+    corrector = load_corrector(device="cpu")
+    assert corrector.kind == "denoiser" and corrector.lm is None
+    assert "encoder.pth" not in asked and "edit_tagger.pth" not in asked
+
+
+def test_hub_falls_back_to_the_old_model(monkeypatch, tmp_path, parts):
+    from sanskrit_tagger.corrector.hub import load_corrector
+
+    asked = fake_hub(monkeypatch, tmp_path, parts, with_denoiser=False)
+    corrector = load_corrector(device="cpu")
+    assert corrector.kind == "tagger" and corrector.lm is not None
+    assert asked[0] == "denoiser.pth" and "encoder.pth" in asked
+
+
+def test_hub_can_be_asked_for_a_given_model(monkeypatch, tmp_path, parts):
+    from sanskrit_tagger.corrector.hub import load_corrector
+
+    fake_hub(monkeypatch, tmp_path, parts, with_denoiser=True)
+    assert load_corrector(model="tagger", device="cpu").kind == "tagger"
+    fake_hub(monkeypatch, tmp_path, parts, with_denoiser=False)
+    with pytest.raises(EntryNotFoundError):
+        load_corrector(model="denoiser", device="cpu")
+    with pytest.raises(ValueError):
+        load_corrector(model="beam", device="cpu")

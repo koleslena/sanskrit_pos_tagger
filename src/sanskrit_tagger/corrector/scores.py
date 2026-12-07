@@ -15,6 +15,9 @@ from sanskrit_tagger.corrector.vocab import (BOS_ID, MASK_ID, PAD_ID,
 #: вставлять» и потому разрешён.
 BANNED_REPLACE = (PAD_ID, UNK_ID, BOS_ID)
 BANNED_INSERT = (UNK_ID, BOS_ID)
+#: У денойзера заполнитель в голове знака — ответ «здесь ничего нет»
+#: (убрать знак), а маска — служебный знак предобучения.
+BANNED_DENOISE = (UNK_ID, BOS_ID, MASK_ID)
 
 #: Сколько лучших символов замены и вставки хранить на позицию.
 TOP = 8
@@ -139,3 +142,53 @@ def lm_scores(model, vocab, texts, device="cpu", batch_size=128,
             if progress and (done // batch_size) % 50 == 0:
                 print(f"  {done}/{len(jobs)} копий", flush=True)
     return out
+
+
+def denoise_scores(model, vocab, texts, device="cpu", batch_size=64,
+                   margin=32):
+    """Ответы денойзера: по строке на позицию, как у tagger_scores.
+
+    keep_p — вероятность знака, который стоит во входе; alt_id и alt_p —
+    лучший другой ответ (номер заполнителя значит «убрать знак»); ins_id
+    и ins_p — лучший знак вставки; known — есть ли знак входа в словаре.
+    """
+    import torch
+
+    model = model.to(device).eval()
+    offs = offsets(texts)
+    n = int(offs[-1])
+    out = {"keep_p": np.zeros(n, np.float32),
+           "alt_id": np.zeros(n, np.int16),
+           "alt_p": np.zeros(n, np.float32),
+           "ins_id": np.zeros(n, np.int16),
+           "ins_p": np.zeros(n, np.float32),
+           "known": np.zeros(n, bool)}
+    jobs = sorted(plan(texts, model.max_len, margin),
+                  key=lambda j: j[2] - j[1])
+    with torch.no_grad():
+        for group in batches(jobs, batch_size):
+            seqs = [vocab.encode(texts[ti][start:end])
+                    for ti, start, end, _, _ in group]
+            width = max(len(s) for s in seqs)
+            x = torch.tensor([s + [PAD_ID] * (width - len(s)) for s in seqs],
+                             dtype=torch.long, device=device)
+            _, rep_logits, ins_logits = model(x)
+            for j in BANNED_DENOISE:
+                rep_logits[..., j] = float("-inf")
+            for j in BANNED_INSERT:
+                ins_logits[..., j] = float("-inf")
+            probs = rep_logits.float().softmax(-1)
+            here = x.unsqueeze(-1)
+            found = {"keep_p": probs.gather(-1, here).squeeze(-1)}
+            found["alt_p"], found["alt_id"] = (
+                probs.scatter(-1, here, 0.0).max(-1))
+            found["ins_p"], found["ins_id"] = (
+                ins_logits.float().softmax(-1).max(-1))
+            found["known"] = x != UNK_ID
+            found = {k: v.cpu().numpy() for k, v in found.items()}
+            for k, job in enumerate(group):
+                m = len(seqs[k])
+                for name, values in found.items():
+                    place(out[name], offs, job, values[k, :m])
+    return out
+

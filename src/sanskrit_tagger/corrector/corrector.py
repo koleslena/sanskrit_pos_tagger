@@ -81,8 +81,52 @@ def edits_for(sc, s, picked=None, judged=frozenset()):
     return out
 
 
+def is_denoiser(model):
+    """Обучена ли модель как денойзер: так записано в её конфигурации."""
+    return getattr(model, "config", {}).get("decode") == "denoise"
+
+
+def denoise_edits(source, keep_p, alt_chars, alt_p, ins_chars, ins_p,
+                  known=None, threshold=BASE_THRESHOLD):
+    """Правки одного текста по ответам денойзера.
+
+    Денойзер в каждой позиции называет знак, который там должен стоять.
+    keep_p — вероятность знака, что стоит во входе; alt_chars и alt_p —
+    лучший другой ответ (пустая строка — «здесь ничего нет», убрать знак).
+    Правка делается, если другой ответ вероятнее стоящего знака и не ниже
+    threshold; её уверенность — вероятность этого ответа. Вставки — как у
+    модели правок: ins_chars и ins_p. Все списки длиной len(source) + 1,
+    нулевая позиция служебная (к ней цепляются вставки в начало). known
+    ложно там, где знака входа нет в словаре модели: такие места не
+    трогаются.
+    """
+    out = []
+
+    def insert(i):
+        if ins_chars[i] and ins_p[i] >= threshold:
+            out.append(Edit(i, i, "", ins_chars[i], float(ins_p[i])))
+
+    insert(0)
+    for i in range(1, len(source) + 1):
+        at = i - 1
+        sure_ = alt_p[i] >= threshold and alt_p[i] > keep_p[i]
+        if sure_ and (known is None or known[i]):
+            now = alt_chars[i]
+            if now != source[at]:
+                out.append(Edit(at, i, source[at], now, float(alt_p[i])))
+        insert(i)
+    return out
+
+
 class Corrector:
     """Корректор: головки правок, по желанию вместе с языковой моделью.
+
+    Понимает модели двух устройств. Модель правок (три головки: что
+    сделать со знаком, на что заменить, что вставить) — та, что вышла в
+    0.4.0. Денойзер (с 0.4.2) в каждой позиции называет знак, который
+    там должен стоять; он точнее, и гибрид ему не нужен: lm и channel для
+    денойзера не используются. Какая перед ним модель, корректор узнаёт
+    из её конфигурации сам; kind — "denoiser" или "tagger".
 
     model — модель правок, vocab — её словарь. Если даны lm (предобученный
     энкодер) и channel (матрица путаницы распознавателя), замену символа
@@ -101,6 +145,9 @@ class Corrector:
 
         self.device = get_device(device)
         self.model = model.to(self.device).eval()
+        self.kind = "denoiser" if is_denoiser(model) else "tagger"
+        if self.kind == "denoiser":
+            lm = None
         self.lm = lm.to(self.device).eval() if lm is not None else None
         self.vocab = vocab
         self.channel = channel or {}
@@ -112,6 +159,8 @@ class Corrector:
     def find(self, texts):
         """Все правки, которые предлагает модель, по списку на текст."""
         texts = list(texts)
+        if self.kind == "denoiser":
+            return self.find_denoised(texts)
         offs = scores.offsets(texts)
         found = scores.tagger_scores(self.model, self.vocab, texts,
                                      self.device, self.batch_size)
@@ -133,6 +182,24 @@ class Corrector:
                       for r, c, g in zip(rows, chars, gain)
                       if g >= self.gain}
         return [edits_for(sc, s, picked, judged) for s in range(len(sc))]
+
+    def find_denoised(self, texts):
+        """Правки денойзера, по списку на текст."""
+        found = scores.denoise_scores(self.model, self.vocab, texts,
+                                      self.device, self.batch_size)
+        offs = scores.offsets(texts)
+        emit = self.vocab.emit
+        out = []
+        for s, source in enumerate(texts):
+            a, b = int(offs[s]), int(offs[s + 1])
+            out.append(denoise_edits(
+                source, found["keep_p"][a:b].tolist(),
+                [emit(int(c)) for c in found["alt_id"][a:b]],
+                found["alt_p"][a:b].tolist(),
+                [emit(int(c)) for c in found["ins_id"][a:b]],
+                found["ins_p"][a:b].tolist(),
+                found["known"][a:b].tolist()))
+        return out
 
     def __call__(self, text, threshold=None):
         """Один текст -> Result; список текстов -> список Result."""
