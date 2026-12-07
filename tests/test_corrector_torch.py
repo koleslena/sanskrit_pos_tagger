@@ -160,3 +160,26 @@ def test_hub_can_be_asked_for_a_given_model(monkeypatch, tmp_path, parts):
         load_corrector(model="denoiser", device="cpu")
     with pytest.raises(ValueError):
         load_corrector(model="beam", device="cpu")
+
+
+def test_default_threshold_depends_on_the_model(parts):
+    from sanskrit_tagger.corrector.corrector import DENOISER_THRESHOLD
+
+    model, vocab = parts
+    assert Corrector(model, vocab, device="cpu").threshold == BASE_THRESHOLD
+    model.config["decode"] = "denoise"
+    corrector = Corrector(model, vocab, device="cpu")
+    assert corrector.threshold == DENOISER_THRESHOLD == 0.5
+    assert Corrector(model, vocab, threshold=0.6,
+                     device="cpu").threshold == 0.6
+
+
+def test_denoiser_rounds_keep_edits_in_source_coordinates(denoiser):
+    model, vocab = denoiser
+    one = Corrector(model, vocab, device="cpu", rounds=1, threshold=0.3)
+    two = Corrector(model, vocab, device="cpu", rounds=2, threshold=0.3)
+    for corrector in (one, two):
+        for source, result in zip(TEXTS, corrector(TEXTS)):
+            assert result.text == apply_edits(source, result.edits)
+            for edit in result.edits:
+                assert source[edit.start:edit.end] == edit.was

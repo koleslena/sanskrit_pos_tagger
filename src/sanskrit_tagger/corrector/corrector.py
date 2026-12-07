@@ -11,6 +11,10 @@ from sanskrit_tagger.corrector.edits import DELETE, REPLACE
 #: вовсе, поэтому порог пользователя имеет смысл только выше.
 BASE_THRESHOLD = 0.3
 
+#: Порог денойзера по умолчанию. Выбран на проверочной части бенчмарка:
+#: CER тот же, что при 0.3, а верных слов портится на полпункта меньше.
+DENOISER_THRESHOLD = 0.5
+
 
 @dataclass
 class Edit:
@@ -118,6 +122,106 @@ def denoise_edits(source, keep_p, alt_chars, alt_p, ins_chars, ins_p,
     return out
 
 
+def apply_round(chars, edits, dropped):
+    """Один проход правок по размеченному тексту.
+
+    chars — знаки текущего текста: (знак, откуда, уверенность). «Откуда» —
+    номер знака исходного текста, если знак дошёл до сюда нетронутым, или
+    None, если его поставила правка; уверенность — этой правки. dropped —
+    исходные знаки, которые правки убрали или заменили: номер ->
+    уверенность. Правки — в координатах текущего текста.
+    """
+    inserts, spans = {}, {}
+    for edit in edits:
+        if edit.start == edit.end:
+            inserts.setdefault(edit.start, []).append(edit)
+        else:
+            spans[edit.start] = edit
+    out, k = [], 0
+
+    def put(text, conf):
+        out.extend((ch, None, conf) for ch in text)
+
+    while True:
+        for edit in inserts.get(k, []):
+            put(edit.now, edit.confidence)
+        if k >= len(chars):
+            break
+        edit = spans.get(k)
+        if edit is None:
+            out.append(chars[k])
+            k += 1
+            continue
+        confs = [edit.confidence]
+        for ch, origin, conf in chars[k:edit.end]:
+            if origin is not None:
+                dropped[origin] = min(dropped.get(origin, 1.0),
+                                      edit.confidence)
+            elif conf is not None:
+                confs.append(conf)
+        put(edit.now, min(confs))
+        k = edit.end
+    return out
+
+
+def edits_from(source, chars, dropped):
+    """Итоговые правки в координатах исходного текста.
+
+    Знаки, дошедшие нетронутыми, — опоры; всё между соседними опорами —
+    одна правка: что было в исходном тексте и что стало. Её уверенность —
+    наименьшая из уверенностей правок, которые в ней участвовали.
+    """
+    out = []
+    prev, pending = -1, []
+
+    def close(upto):
+        start, end = prev + 1, upto
+        was, now = source[start:end], "".join(ch for ch, _ in pending)
+        if was == now:
+            return
+        confs = [conf for _, conf in pending if conf is not None]
+        confs += [dropped[j] for j in range(start, end) if j in dropped]
+        out.append(Edit(start, end, was, now,
+                        float(min(confs)) if confs else None))
+
+    for ch, origin, conf in chars:
+        if origin is None:
+            pending.append((ch, conf))
+            continue
+        if pending or origin != prev + 1:
+            close(origin)
+        prev, pending = origin, []
+    if pending or prev + 1 != len(source):
+        close(len(source))
+    return out
+
+
+def run_rounds(sources, propose, threshold, rounds=2):
+    """Несколько проходов модели; правки — в координатах исходных текстов.
+
+    propose(список текстов) -> список правок на текст. После прохода
+    текст с принятыми правками (не ниже threshold) подаётся снова: так
+    набираются вставки из нескольких знаков и правки, которые стали видны
+    после первых. Тексты без правок в следующий проход не идут.
+    """
+    states = [[(ch, j, None) for j, ch in enumerate(src)] for src in sources]
+    dropped = [{} for _ in sources]
+    active = list(range(len(sources)))
+    for _ in range(rounds):
+        if not active:
+            break
+        texts = ["".join(ch for ch, _, _ in states[i]) for i in active]
+        still = []
+        for i, edits in zip(active, propose(texts)):
+            kept = [e for e in edits if e.confidence >= threshold]
+            if kept:
+                states[i] = apply_round(states[i], kept, dropped[i])
+                still.append(i)
+        active = still
+    return [edits_from(src, state, gone)
+            for src, state, gone in zip(sources, states, dropped)]
+
+
 class Corrector:
     """Корректор: головки правок, по желанию вместе с языковой моделью.
 
@@ -134,13 +238,19 @@ class Corrector:
     замена делается при запасе не меньше gain. Так правок меньше, а верных
     среди них больше.
 
-    threshold — минимальная уверенность правки. 0.3 — всё, что предлагает
-    модель; выше — осторожнее.
+    threshold — минимальная уверенность правки; по умолчанию 0.5 у
+    денойзера и 0.3 у модели правок (0.3 — всё, что она предлагает).
+    Выше — осторожнее.
+
+    rounds — сколько раз денойзер проходит по тексту: второй проход
+    добирает вставки из нескольких знаков и то, что стало видно после
+    первого. Правки при этом всё равно в координатах исходного текста.
+    Модель правок проходит один раз, как в 0.4.0.
     """
 
     def __init__(self, model, vocab, lm=None, channel=None,
-                 threshold=BASE_THRESHOLD, weight=2.0, gain=0.5,
-                 device=None, batch_size=32):
+                 threshold=None, weight=2.0, gain=0.5,
+                 device=None, batch_size=32, rounds=2):
         from sanskrit_tagger.device_util import get_device
 
         self.device = get_device(device)
@@ -151,7 +261,11 @@ class Corrector:
         self.lm = lm.to(self.device).eval() if lm is not None else None
         self.vocab = vocab
         self.channel = channel or {}
+        if threshold is None:
+            threshold = (DENOISER_THRESHOLD if self.kind == "denoiser"
+                         else BASE_THRESHOLD)
         self.threshold = threshold
+        self.rounds = rounds
         self.weight = weight
         self.gain = gain
         self.batch_size = batch_size
@@ -207,6 +321,14 @@ class Corrector:
         texts = [text] if single else list(text)
         limit = self.threshold if threshold is None else threshold
         results = []
+        # getattr: наследники из 0.4.0, которые не зовут __init__, kind и
+        # rounds не знают — для них всё как раньше.
+        if getattr(self, "kind", "tagger") == "denoiser":
+            found = run_rounds(texts, self.find_denoised, limit,
+                               getattr(self, "rounds", 2))
+            for source, edits in zip(texts, found):
+                results.append(Result(apply_edits(source, edits), edits))
+            return results[0] if single else results
         for source, edits in zip(texts, self.find(texts)):
             kept = [e for e in edits if e.confidence >= limit]
             results.append(Result(apply_edits(source, kept), kept))

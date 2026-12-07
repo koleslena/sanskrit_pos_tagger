@@ -6,7 +6,7 @@ import numpy as np
 from sanskrit_tagger.corrector import fusion
 from sanskrit_tagger.corrector.corrector import (
     Corrector, Edit, Result, apply_edits, denoise_edits, edits_for,
-    is_denoiser, sure)
+    is_denoiser, run_rounds, sure)
 from sanskrit_tagger.corrector.vocab import Vocab
 
 VOCAB = Vocab(list("कखगबवम "))
@@ -164,3 +164,74 @@ def test_model_kind_is_read_from_its_config():
     assert is_denoiser(Model({"decode": "denoise"}))
     assert not is_denoiser(Model({"d_model": 512}))
     assert not is_denoiser(object())
+
+
+# --- несколько проходов ----------------------------------------------------
+
+def proposer(plan):
+    """Подменная модель: текст -> заранее заданные правки. Запоминает,
+    какие тексты ей показали."""
+    seen = []
+
+    def propose(texts):
+        seen.append(list(texts))
+        return [list(plan.get(t, [])) for t in texts]
+
+    return propose, seen
+
+
+def test_two_rounds_build_one_insertion_in_source_coordinates():
+    propose, seen = proposer({
+        "कग": [Edit(1, 1, "", "्", 0.8)],
+        "क्ग": [Edit(2, 2, "", "र", 0.6)],
+    })
+    [edits] = run_rounds(["कग"], propose, 0.5)
+    assert edits == [Edit(1, 1, "", "्र", 0.6)]
+    assert apply_edits("कग", edits) == "क्रग"
+    assert seen == [["कग"], ["क्ग"]]
+
+
+def test_edits_of_both_rounds_keep_their_places():
+    propose, _ = proposer({
+        "कबगम": [Edit(1, 2, "ब", "व", 0.9)],
+        "कवगम": [Edit(3, 4, "म", "", 0.7)],
+    })
+    [edits] = run_rounds(["कबगम"], propose, 0.5)
+    assert edits == [Edit(1, 2, "ब", "व", 0.9), Edit(3, 4, "म", "", 0.7)]
+
+
+def test_second_round_can_undo_the_first():
+    propose, _ = proposer({
+        "कबग": [Edit(1, 2, "ब", "व", 0.9)],
+        "कवग": [Edit(1, 2, "व", "ब", 0.8)],
+    })
+    assert run_rounds(["कबग"], propose, 0.5) == [[]]
+
+
+def test_weak_edits_are_dropped_and_finished_texts_rest():
+    propose, seen = proposer({
+        "कबग": [Edit(1, 2, "ब", "व", 0.4)],
+        "गम": [Edit(0, 0, "", "अ", 0.9)],
+    })
+    first, second = run_rounds(["कबग", "गम"], propose, 0.5, rounds=3)
+    assert first == []
+    assert second == [Edit(0, 0, "", "अ", 0.9)]
+    assert seen == [["कबग", "गम"], ["अगम"]]
+
+
+def test_neighbouring_edits_merge_into_one_span():
+    propose, _ = proposer({
+        "कबग": [Edit(1, 2, "ब", "व", 0.9), Edit(2, 2, "", "्", 0.6),
+                Edit(2, 3, "ग", "", 0.7)],
+    })
+    [edits] = run_rounds(["कबग"], propose, 0.5, rounds=1)
+    assert edits == [Edit(1, 3, "बग", "व्", 0.6)]
+    assert apply_edits("कबग", edits) == "कव्"
+
+
+def test_one_round_gives_the_same_edits_as_before():
+    edits = [Edit(0, 0, "", "अ", 0.9), Edit(1, 2, "ब", "व", 0.8),
+             Edit(3, 4, "म", "", 0.7)]
+    propose, _ = proposer({"कबगम": edits})
+    [got] = run_rounds(["कबगम"], propose, 0.5, rounds=1)
+    assert got == edits
