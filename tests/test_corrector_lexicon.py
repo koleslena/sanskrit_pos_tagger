@@ -62,6 +62,8 @@ def test_word_end_changed_by_outer_sandhi():
     assert not lex.known("rAmorUpyakam")
 
 
-def test_devanagari_words_from_the_space_example():
+def test_merge_in_devanagari_with_a_long_enough_right_part():
     lex = Lexicon(["sArDa", "eka", "ekarUpyakam", "rUpyakam"])
     assert lex.knows("सार्धैकरूप्यकं")
+    # एक короче четырёх букв: без готовой формы ekarUpyakam не разбирается.
+    assert not Lexicon(["sArDa", "eka", "rUpyakam"]).knows("सार्धैकरूप्यकं")
