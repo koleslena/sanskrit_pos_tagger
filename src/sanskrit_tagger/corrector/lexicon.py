@@ -13,6 +13,7 @@
     for start, end, word in suspicious(text, lexicon):
         print(word)
 """
+import functools
 import os
 import re
 
@@ -26,13 +27,43 @@ WORD_RE = re.compile(r"[ऀ-ॣॱ-ॿ]+")
 #: известные обрывки распадётся любая бессмыслица.
 MIN_PART = 4
 
+#: Слияние гласных на стыке частей составного слова (SLP1): знак на стыке
+#: -> из каких концов он мог получиться, (конец левой части, начало
+#: правой). सार्ध + एक -> सार्धैक: E на стыке — это a + e.
+VOWEL_MERGE = {
+    "A": (("a", "a"), ("a", "A"), ("A", "a"), ("A", "A")),
+    "e": (("a", "i"), ("a", "I"), ("A", "i"), ("A", "I")),
+    "o": (("a", "u"), ("a", "U"), ("A", "u"), ("A", "U")),
+    "E": (("a", "e"), ("a", "E"), ("A", "e"), ("A", "E")),
+    "O": (("a", "o"), ("a", "O"), ("A", "o"), ("A", "O")),
+    "I": (("i", "i"), ("i", "I"), ("I", "i"), ("I", "I")),
+    "U": (("u", "u"), ("u", "U"), ("U", "u"), ("U", "U")),
+}
+
+#: i или u перед другим гласным становятся y и v: इति + अपि -> इत्यपि.
+GLIDES = {"y": ("i", "I"), "v": ("u", "U")}
+VOWELS = frozenset("aAiIuUfFxXeEoO")
+
+#: Конец слова после внешнего сандхи -> каким он стоит в словаре:
+#: रामो (रामः), पुनर् (पुनः), तद् (तत्) и т. п.
+FINAL = (("o", "aH"), ("r", "H"), ("S", "H"), ("s", "H"), ("z", "H"),
+         ("d", "t"), ("g", "k"), ("b", "p"), ("A", "AH"), ("a", "aH"))
+
 
 class Lexicon:
-    """Множество словоформ в SLP1."""
+    """Множество словоформ в SLP1.
 
-    def __init__(self, forms=()):
+    С sandhi=True (по умолчанию) слово признаётся и тогда, когда части
+    составного слова слились по сандхи гласных, а конец слова изменён
+    внешним сандхи. На валидации бенчмарка это снимает треть ложных
+    пометок (вместе с лексиконом 0.4.3) ценой седьмой части найденных
+    ошибок; sandhi=False — прежнее поведение.
+    """
+
+    def __init__(self, forms=(), sandhi=True):
         self.forms = set(forms)
         self.max_len = max((len(f) for f in self.forms), default=0)
+        self.sandhi = sandhi
 
     def __len__(self):
         return len(self.forms)
@@ -61,11 +92,66 @@ class Lexicon:
                     reach[j] = True
         return reach[n]
 
+    def has(self, piece, last=True):
+        """Есть ли кусок в лексиконе с поправкой на сандхи.
+
+        Анусвара на конце куска читается и как m (तं и तम्); у последнего
+        куска слова, кроме того, конец может быть изменён внешним
+        сандхи.
+        """
+        if piece in self.forms:
+            return True
+        if piece.endswith("M") and piece[:-1] + "m" in self.forms:
+            return True
+        if last:
+            for end, was in FINAL:
+                if (piece.endswith(end)
+                        and piece[:-len(end)] + was in self.forms):
+                    return True
+        return False
+
+    def joins(self, form, min_part=MIN_PART):
+        """Делится ли слово на известные куски с сандхи на стыках."""
+        n = len(form)
+
+        @functools.lru_cache(maxsize=None)
+        def rest(i, head):
+            # Остаток слова с позиции i; head — гласный, которым начинается
+            # следующий кусок, если стык слил его с концом предыдущего.
+            if i == n:
+                return head == ""
+            for j in range(i + 1, min(n, i + self.max_len) + 1):
+                piece = head + form[i:j]
+                if (len(piece) >= min_part and self.has(piece, j == n)
+                        and (j == n or rest(j, ""))):
+                    return True
+                if j >= n:
+                    continue
+                joint = form[j - 1]
+                for left, right in VOWEL_MERGE.get(joint, ()):
+                    part = head + form[i:j - 1] + left
+                    if (len(part) >= min_part and self.has(part, False)
+                            and rest(j, right)):
+                        return True
+                if joint in GLIDES and form[j] in VOWELS:
+                    for left in GLIDES[joint]:
+                        part = head + form[i:j - 1] + left
+                        if (len(part) >= min_part
+                                and self.has(part, False) and rest(j, "")):
+                            return True
+            return False
+
+        return rest(0, "")
+
     def known(self, form):
         """Признаёт ли лексикон форму в SLP1."""
-        if form in self.forms:
+        if not self.sandhi:
+            if form in self.forms:
+                return True
+            return len(form) > MIN_PART and self.splits(form)
+        if self.has(form):
             return True
-        return len(form) > MIN_PART and self.splits(form)
+        return len(form) > MIN_PART and self.joins(form)
 
     def knows(self, word):
         """Признаёт ли лексикон слово в деванагари."""

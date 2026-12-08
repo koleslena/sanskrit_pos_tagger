@@ -15,6 +15,7 @@ def test_known_whole_or_built_from_known_parts():
     assert not lex.known("Darmakzatre")
     # Короткие куски не в счёт: иначе признаётся что угодно.
     assert not lex.known("caca")
+    assert not Lexicon(["ca"], sandhi=False).known("caca")
     assert lex.knows("धर्मक्षेत्रे") and not lex.knows("धर्मक्षत्रे")
 
 
@@ -33,3 +34,34 @@ def test_lexicon_is_read_from_a_file(tmp_path):
     path.write_text("Darma\n\nkzetre\n", encoding="utf-8")
     lex = Lexicon.load(str(path))
     assert len(lex) == 2 and lex.known("Darma")
+
+
+def test_vowels_merged_at_the_joint_of_a_compound():
+    lex = Lexicon(["sArDa", "ekaka", "rUpyakam", "mahA", "ISvara",
+                   "devAlaya"])
+    assert lex.known("sArDEkaka")           # a + e -> E
+    assert lex.known("maheSvara")           # A + I -> e
+    assert lex.known("mahArUpyakam")
+    assert not lex.known("sArDOkaka")       # a + e не даёт O
+    assert not Lexicon(["sArDa", "ekaka"], sandhi=False).known(
+        "sArDEkaka")
+
+
+def test_glide_before_another_vowel():
+    lex = Lexicon(["prati", "upakAra", "maDu", "ariH"])
+    assert lex.known("pratyupakAra")        # i + u -> yu
+    assert lex.known("maDvariH")            # u + a -> va
+    assert not lex.known("pratvupakAra")
+
+
+def test_word_end_changed_by_outer_sandhi():
+    lex = Lexicon(["rAmaH", "punaH", "tat", "vAk", "rUpyakam"])
+    for form in ("rAmo", "punar", "tad", "vAg", "rUpyakaM"):
+        assert lex.known(form), form
+    # Внутри составного слова конец части не меняется внешним сандхи.
+    assert not lex.known("rAmorUpyakam")
+
+
+def test_devanagari_words_from_the_space_example():
+    lex = Lexicon(["sArDa", "eka", "ekarUpyakam", "rUpyakam"])
+    assert lex.knows("सार्धैकरूप्यकं")
